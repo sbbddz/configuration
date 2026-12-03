@@ -8,7 +8,8 @@ require("rxs")
 local picker = [[
   LIST="rex ls --json | jq -r '.sessions[] | \"\\(.session_id)\\t\\(.label)\"'"
   export LIST
-  IDX=$(eval "$LIST" | awk -F '\t' -v cur="$REX_SESSION" '$1 == cur { print NR; exit }')
+  CUR=$(rex whoami --json | jq -r .session_id)
+  IDX=$(eval "$LIST" | awk -F '\t' -v cur="$CUR" '$1 == cur { print NR; exit }')
   CONFIRM='sh -c '\''printf "Kill session %s? [y/N] " "$1"; read -r a; case "$a" in [yY]) rex session kill "$2";; esac'\'' sh {2} {1}'
   sel=$(eval "$LIST" | fzf --reverse --delimiter='\t' --with-nth=2 --disabled --sync \
     --prompt='session> ' --header='j/k move · i search · x close · enter select · esc quit' \

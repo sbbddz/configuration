@@ -10,7 +10,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
@@ -45,6 +45,8 @@ interface Job {
 	task: string;
 	status: JobStatus;
 	color: JobColor;
+	worktree?: string;
+	base: string;
 	branch?: string;
 	cwd: string;
 	sessionId: string;
@@ -62,12 +64,15 @@ interface Job {
 
 interface SubagentArgs {
 	task: string;
-	worktree?: boolean | string;
+	worktree?: string | null;
+	cwd?: string;
 	name?: string;
 }
 
 interface StartDetails {
 	name: string;
+	worktree?: string;
+	base: string;
 	branch?: string;
 	cwd: string;
 	sessionId: string;
@@ -77,6 +82,8 @@ interface StartDetails {
 interface SubagentDetails {
 	name: string;
 	status: JobStatus;
+	worktree?: string;
+	base?: string;
 	branch?: string;
 	cwd: string;
 	durationMs: number;
@@ -190,49 +197,28 @@ async function mainRoot(pi: ExtensionAPI, cwd: string): Promise<string> {
 	return common.code === 0 ? dirname(common.stdout.trim()) : top.stdout.trim();
 }
 
-async function worktrees(pi: ExtensionAPI, root: string): Promise<Worktree[]> {
-	const result = await pi.exec("git", ["worktree", "list", "--porcelain"], { cwd: root });
-	if (result.code !== 0) throw new Error(result.stderr.trim() || "git worktree list failed");
-	const found: Worktree[] = [];
-	let current: Worktree | undefined;
-	for (const line of result.stdout.split("\n")) {
-		if (line.startsWith("worktree ")) {
-			if (current) found.push(current);
-			current = { path: line.slice("worktree ".length).trim(), branch: "" };
-		} else if (current && line.startsWith("branch ")) {
-			current.branch = line.slice("branch ".length).replace(/^refs\/heads\//, "").trim();
-		}
-	}
-	if (current) found.push(current);
-	return found.filter((worktree) => worktree.path && worktree.branch);
-}
-
 async function currentBranch(pi: ExtensionAPI, cwd: string): Promise<string | undefined> {
 	const result = await pi.exec("git", ["branch", "--show-current"], { cwd });
 	return result.code === 0 ? result.stdout.trim() || undefined : undefined;
 }
 
-async function createWorktree(pi: ExtensionAPI, cwd: string, name: string): Promise<Worktree> {
-	const result = await pi.exec(WT_BIN, ["new", name], { cwd });
-	if (result.code !== 0) throw new Error(result.stderr.trim() || `wt new ${name} failed`);
+async function createWorktree(pi: ExtensionAPI, base: string, name: string): Promise<Worktree> {
+	const result = await pi.exec(WT_BIN, ["new", name], { cwd: base });
+	if (result.code !== 0) {
+		throw new Error(
+			`Cannot create worktree "${name}" from ${base} (needs a git repository there): ${result.stderr.trim() || `wt exited with code ${result.code}`}`,
+		);
+	}
 	const path = result.stdout.trim().split("\n").pop() ?? "";
 	if (!path || !existsSync(path)) throw new Error(`wt new ${name} returned no worktree path`);
 	return { path, branch: (await currentBranch(pi, path)) ?? name };
 }
 
-async function reuseWorktree(pi: ExtensionAPI, root: string, target: string): Promise<Worktree> {
-	const expanded = target.startsWith("~") ? join(homedir(), target.slice(1)) : target;
-	if (isAbsolute(expanded) || target.startsWith(".")) {
-		const path = isAbsolute(expanded) ? expanded : resolve(root, expanded);
-		if (!existsSync(path) || !statSync(path).isDirectory()) throw new Error(`Not a directory: ${path}`);
-		return { path, branch: await currentBranch(pi, path) };
-	}
-
-	const all = await worktrees(pi, root);
-	const found = all.find((worktree) => worktree.branch === target);
-	if (found) return found;
-	const available = all.map((worktree) => worktree.branch).filter(Boolean);
-	throw new Error(`No worktree for "${target}". Available: ${available.join(", ") || "none"}`);
+function resolveDir(base: string, value: string): string {
+	const expanded = value.startsWith("~") ? join(homedir(), value.slice(1)) : value;
+	const path = resolve(base, expanded);
+	if (!existsSync(path) || !statSync(path).isDirectory()) throw new Error(`Not a directory: ${path}`);
+	return path;
 }
 
 function widgetActivity(line: string, theme: Theme, color: JobColor): string {
@@ -257,7 +243,7 @@ function widgetText(theme: Theme): string {
 			const dot = theme.fg(job.color, "●");
 			const name = theme.fg(job.color, theme.bold(clip(job.name, 16).padEnd(16)));
 			const time = theme.fg("dim", formatDuration(Date.now() - job.startedAt).padStart(6));
-			return `${dot} ${name} ${time}  ${widgetActivity(last, theme, job.color)}`;
+			return `${dot}  ${name}  ${time}  ${widgetActivity(last, theme, job.color)}`;
 		})
 		.join("\n");
 }
@@ -346,29 +332,27 @@ async function startJob(pi: ExtensionAPI, ctx: ExtensionContext, args: SubagentA
 	if (running >= MAX_JOBS) {
 		throw new Error(`Already ${MAX_JOBS} subagents running.`);
 	}
-	const base = args.name ? cleanName(args.name) : slug(task);
-	if (args.name && (jobs.has(base) || pendingNames.has(base))) {
-		throw new Error(`A subagent named "${base}" already exists in this session.`);
+	const worktreeName = args.worktree?.trim() || undefined;
+	const baseName = args.name ? cleanName(args.name) : worktreeName ? cleanName(worktreeName) : slug(task);
+	if (args.name && (jobs.has(baseName) || pendingNames.has(baseName))) {
+		throw new Error(`A subagent named "${baseName}" already exists in this session.`);
 	}
-	const name = args.name ? base : uniqueName(base);
+	const name = args.name ? baseName : uniqueName(baseName);
 	pendingNames.add(name);
 	let cwd = ctx.cwd;
+	let base = ctx.cwd;
 	let branch: string | undefined;
 	let root: string | undefined;
 	try {
-		const mode = args.worktree ?? false;
+		base = args.cwd ? resolveDir(ctx.cwd, args.cwd) : ctx.cwd;
 		root = await mainRoot(pi, ctx.cwd).catch(() => undefined);
-		if (mode === true) {
-			const worktree = await createWorktree(pi, ctx.cwd, name);
+		cwd = base;
+		if (worktreeName) {
+			const worktree = await createWorktree(pi, base, worktreeName);
 			cwd = worktree.path;
 			branch = worktree.branch;
-		} else if (typeof mode === "string") {
-			if (!root) throw new Error("Reusing a worktree needs a git repository");
-			const worktree = await reuseWorktree(pi, root, mode);
-			cwd = worktree.path;
-			branch = worktree.branch;
-		} else if (mode !== false) {
-			throw new Error("worktree must be true, false, or a branch/path");
+		} else {
+			branch = await currentBranch(pi, base);
 		}
 		cwd = resolve(cwd);
 	} catch (error) {
@@ -404,6 +388,8 @@ async function startJob(pi: ExtensionAPI, ctx: ExtensionContext, args: SubagentA
 		task,
 		status: "running",
 		color: JOB_COLORS[nextColor++ % JOB_COLORS.length],
+		worktree: worktreeName,
+		base,
 		branch,
 		cwd,
 		sessionId: `agent-${name}-${stamp}`,
@@ -455,6 +441,8 @@ function finishJob(
 				{
 					name: job.name,
 					status: job.status,
+					worktree: job.worktree,
+					base: job.base,
 					branch: job.branch,
 					cwd: job.cwd,
 					sessionId: job.sessionId,
@@ -477,7 +465,9 @@ function finishJob(
 	const preview = clip(firstLine(job.report), 300);
 	const meta = [
 		`Subagent "${job.name}" ${job.status}.`,
+		job.worktree ? `Worktree: ${job.worktree} from ${job.base}` : "",
 		job.branch ? `Branch: ${job.branch}` : "",
+		`Directory: ${job.cwd}`,
 		`Report: ${job.paths.report}`,
 	].filter(Boolean).join("\n");
 	const content = [
@@ -562,6 +552,8 @@ function detailsOf(job: Job, withTask = false): SubagentDetails {
 	return {
 		name: job.name,
 		status: job.status,
+		worktree: job.worktree,
+		base: job.base,
 		branch: job.branch,
 		cwd: job.cwd,
 		durationMs: (job.endedAt ?? Date.now()) - job.startedAt,
@@ -578,13 +570,14 @@ function jobLabel(job: Job): string {
 	const mark =
 		job.status === "running" ? "●" : job.status === "done" ? "✓" : job.status === "failed" ? "✗" : "■";
 	const duration = formatDuration((job.endedAt ?? Date.now()) - job.startedAt);
-	return `${mark} ${job.name} · ${job.status} ${duration}${job.branch ? ` · ${job.branch}` : ""}`;
+	const branch = job.branch && job.branch !== job.name ? ` · ${job.branch}` : "";
+	return `${mark} ${job.name} · ${job.status} ${duration}${branch}`;
 }
 
 function header(data: SubagentDetails, theme: Theme): string {
 	const mark = data.status === "running" ? "●" : data.status === "done" ? "✓" : data.status === "failed" ? "✗" : "■";
 	const color = data.status === "done" ? "success" : data.status === "failed" ? "error" : "dim";
-	const where = data.branch ? ` · ${data.branch}` : "";
+	const where = data.branch && data.branch !== data.name ? ` · ${data.branch}` : "";
 	return (
 		theme.fg(color, theme.bold(`${mark} subagent ${data.name}`)) +
 		theme.fg("dim", ` · ${data.status} · ${formatDuration(data.durationMs)}${where}`)
@@ -593,7 +586,7 @@ function header(data: SubagentDetails, theme: Theme): string {
 
 function resultHeader(data: SubagentDetails, theme: Theme): string {
 	const mark = data.status === "running" ? "●" : data.status === "done" ? "✓" : data.status === "failed" ? "✗" : "■";
-	const where = data.branch ? ` · ${data.branch}` : "";
+	const where = data.branch && data.branch !== data.name ? ` · ${data.branch}` : "";
 	return (
 		theme.fg("toolTitle", theme.bold(`${mark} subagent ${data.name}`)) +
 		theme.fg("dim", ` · ${data.status} · ${formatDuration(data.durationMs)}${where}`)
@@ -638,6 +631,8 @@ function entryView(data: SubagentDetails, theme: Theme, expanded: boolean): Cont
 		view.addChild(new Text(theme.fg("muted", data.activity.join("\n")), 1, 0));
 	}
 	const paths = [
+		data.worktree && `worktree ${data.worktree}`,
+		data.base && `base ${data.base}`,
 		data.cwd,
 		data.promptPath && `prompt ${data.promptPath}`,
 		data.reportPath && `report ${data.reportPath}`,
@@ -691,8 +686,9 @@ export default function (pi: ExtensionAPI): void {
 		label: "Subagent",
 		description: [
 			"Run a Pi subagent in the background on one self-contained task. The subagent receives `task` as its entire prompt and reports back when done.",
-			"`worktree` chooses where it runs: false (default) runs in the current directory; true creates or reuses a worktree with `wt new <name>` and runs there; a branch name reuses that existing worktree; a path runs in that directory.",
-			'Examples: worktree:false is the current checkout; worktree:true with name "studio" creates or reuses the studio worktree; worktree:"studio" reuses it; worktree:"/path/to/tree" runs there.',
+			"`cwd` is where it runs: relative to yours (`~` allowed), a subdirectory, or another repo.",
+			"`worktree` is a name, not a flag. Omit it to run in `cwd` (default: current directory). A string creates or reuses `wt new <name>` from the git repository containing `cwd`, and runs the child in that worktree. Worktree creation needs a git repository at that base.",
+			'Examples: { task } current dir; { task, worktree: "studio" } studio worktree from the current repo; { task, cwd: "/Work/rails-backoffice", worktree: "fix" } fix worktree from that repo.',
 			"The subagent sees nothing else, so write a complete brief.",
 		].join(" "),
 		promptSnippet: "subagent — run a background Pi agent on one self-contained task",
@@ -700,21 +696,28 @@ export default function (pi: ExtensionAPI): void {
 			"The subagent sees only `task`; include all context, constraints, and the expected final report.",
 			"Do not poll for it; its report arrives as a message. Keep working on independent tasks or end your turn.",
 			"When a report arrives, read its report file before deciding what to do, and keep the chat reply brief.",
-			"Use `worktree: true` with a distinct name for isolated implementation work; use `worktree: false` for read-only research in the current checkout.",
+			'To isolate edits, pass `worktree` as a name (for example "studio"); it runs `wt new` in `cwd` (default: current dir). Omit it for no worktree.',
+			"To create a worktree in another repo, pass that repo as `cwd` and the worktree name as `worktree`.",
 			"Parallel implementation jobs in the same directory share files; give each one its own worktree.",
 		],
 		parameters: Type.Object({
 			task: Type.String({ description: "The complete prompt for the subagent. It sees nothing else." }),
 			worktree: Type.Optional(
-				Type.Union([Type.Boolean(), Type.String()], {
+				Type.Union([Type.String(), Type.Null()], {
 					description:
-						"false (default) runs in the current directory. true creates or reuses a worktree with `wt new <name>` and runs there. A branch name reuses that existing worktree. A path runs in that directory.",
+						"Worktree name. Omit or null for no worktree. A string runs `wt new <name>` in the git repo at `cwd` (default: current directory) and runs the child there. Needs a git repository at that base.",
+				}),
+			),
+			cwd: Type.Optional(
+				Type.String({
+					description:
+						"Base directory. Without `worktree`, the child runs here. With `worktree`, this is the repo to create it from. Relative to your cwd; `~` allowed.",
 				}),
 			),
 			name: Type.Optional(
 				Type.String({
 					description:
-						"Optional job name; with `worktree: true`, also the new worktree branch. Generated from the task otherwise.",
+						"Job name. Defaults to the worktree name when given, else the task slug. Use a different name for another agent in the same worktree.",
 				}),
 			),
 		}),
@@ -724,7 +727,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 			uiCtx = ctx;
 			const job = await startJob(pi, ctx, args);
-			const where = job.branch ? `branch ${job.branch} in ${job.cwd}` : job.cwd;
+			const where = job.worktree ? `worktree ${job.worktree} at ${job.cwd}, from ${job.base}` : job.cwd;
 			return {
 				content: [
 					{
@@ -732,13 +735,24 @@ export default function (pi: ExtensionAPI): void {
 						text: `Started subagent "${job.name}" (${where}). Its report will arrive as a message. Use /agents to watch or stop it. Prompt: ${job.paths.prompt}`,
 					},
 				],
-				details: { name: job.name, branch: job.branch, cwd: job.cwd, sessionId: job.sessionId, promptPath: job.paths.prompt } satisfies StartDetails,
+				details: {
+					name: job.name,
+					worktree: job.worktree,
+					base: job.base,
+					branch: job.branch,
+					cwd: job.cwd,
+					sessionId: job.sessionId,
+					promptPath: job.paths.prompt,
+				} satisfies StartDetails,
 			};
 		},
 		renderCall(args, theme, context) {
 			const title = `subagent ${args.name ?? ""}`.trim();
-			const where =
-				typeof args.worktree === "string" ? ` · ${args.worktree}` : args.worktree === true ? " · worktree" : "";
+			const where = args.worktree
+				? ` · worktree ${clip(args.worktree, 40)}${args.cwd ? ` from ${clip(args.cwd, 40)}` : ""}`
+				: args.cwd
+					? ` · ${clip(args.cwd, 60)}`
+					: "";
 			let text = theme.fg("toolTitle", theme.bold(title)) + theme.fg("dim", where);
 			const lines = String(args.task ?? "").split("\n");
 			const shown = context.expanded ? lines : lines.slice(0, 8);
@@ -757,7 +771,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 			const details = result.details as StartDetails | undefined;
 			if (options.isPartial || !details?.name) return new Text(theme.fg("muted", "Starting…"), 0, 0);
-			return new Text(theme.fg("dim", `● ${details.name} started · ${details.branch ?? details.cwd}`), 0, 0);
+			return new Text(theme.fg("dim", `● ${details.name} started · ${clip(details.cwd, 90)}`), 0, 0);
 		},
 	});
 

@@ -1,11 +1,14 @@
 {
-  "lastChangelogVersion": "1.6.0",
+  "lastChangelogVersion": "1.8.0",
   "defaultProvider": "opencode-go",
   "defaultModel": "deepseek-v4.1-flash",
-  "hideThinkingBlock": false,
+  "hideThinkingBlock": true,
   "theme": "terminal",
   "packages": [
     "https://github.com/earendil-works/pi-claude-code"
+  ],
+  "skills": [
+    "~/Work/.agents/skills"
   ],
   "defaultThinkingLevel": "max",
   "tuiMode": "regular",
